@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.wav
+*.m4a
+*.mov
+*.mp4
+*.json
+.DS_Store
+Thumbs.db
