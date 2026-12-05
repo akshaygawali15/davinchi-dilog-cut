@@ -2,7 +2,8 @@
 """
 DaVinci Dialog Cut (davinchi-dilog-cut)
 Cross-platform waveform inspection, micro-pause refinement, and frame-exact
-DaVinci Resolve timeline assembly for scripted voiceover & dialogue cutting.
+DaVinci Resolve timeline assembly for audio-only, linked video+audio, and
+externally synced camera+mic voiceover/dialogue cutting.
 """
 
 import argparse
@@ -89,35 +90,87 @@ def connect_resolve(timeline_name: Optional[str] = None):
     return resolve, pm, proj, tl
 
 
-def get_timeline_audio_clip(tl, track_idx: int = 1) -> Tuple[Any, Any, str, float]:
+def get_timeline_media_context(
+    tl, audio_track: int = 1, video_track: int = 1
+) -> Dict[str, Any]:
     """
-    Read the MediaPoolItem directly from the open timeline's audio track.
+    Read the active audio (and optional video) MediaPoolItem directly from the open timeline.
+    Supports three layouts:
+      - 'audio_only': clip only on audio track A<audio_track>
+      - 'linked_av': same video+audio clip on V<video_track> and A<audio_track>
+      - 'synced_av': external audio on A<audio_track> synced with separate video on V<video_track>
     Never searches Media Pool by clip name (prevents name collisions across timelines).
     """
-    items = tl.GetItemListInTrack("audio", track_idx)
-    if not items:
-        raise RuntimeError(f"No clips found on audio track A{track_idx} of timeline '{tl.GetName()}'.")
-
-    item = items[0]
-    mpi = item.GetMediaPoolItem()
-    if not mpi:
-        raise RuntimeError(f"Timeline item '{item.GetName()}' has no linked MediaPoolItem.")
-
-    props = mpi.GetClipProperty() or {}
-    file_path = props.get("File Path") or ""
-    if not file_path or not os.path.isfile(file_path):
-        raise RuntimeError(f"Source media file not found on disk: '{file_path}'")
-
     tl_fps = float(tl.GetSetting("timelineFrameRate") or 24.0)
-    raw_clip_fps = props.get("FPS")
-    clip_fps = float(raw_clip_fps) if raw_clip_fps not in (None, "", 0) else tl_fps
-    return item, mpi, file_path, clip_fps
+    a_items = tl.GetItemListInTrack("audio", audio_track) or []
+    v_items = tl.GetItemListInTrack("video", video_track) or []
+
+    if not a_items and not v_items:
+        raise RuntimeError(
+            f"No clips found on V{video_track} or A{audio_track} of timeline '{tl.GetName()}'."
+        )
+
+    # Prefer audio track for audio source; fall back to video track if clip has embedded audio not on A1.
+    a_item = a_items[0] if a_items else v_items[0]
+    a_mpi = a_item.GetMediaPoolItem()
+    if not a_mpi:
+        raise RuntimeError(f"Timeline item '{a_item.GetName()}' has no linked MediaPoolItem.")
+
+    a_props = a_mpi.GetClipProperty() or {}
+    a_path = a_props.get("File Path") or ""
+    if not a_path or not os.path.isfile(a_path):
+        raise RuntimeError(f"Source audio media file not found on disk: '{a_path}'")
+    a_fps = float(a_props.get("FPS")) if a_props.get("FPS") not in (None, "", 0) else tl_fps
+    a_type = a_props.get("Type") or ""
+
+    v_item = v_items[0] if v_items else None
+    v_mpi = v_item.GetMediaPoolItem() if v_item else None
+    v_props = (v_mpi.GetClipProperty() or {}) if v_mpi else {}
+    v_path = v_props.get("File Path") or ""
+    v_fps = float(v_props.get("FPS")) if v_props.get("FPS") not in (None, "", 0) else tl_fps
+
+    # Determine layout mode
+    if v_mpi and (v_mpi.GetMediaId() == a_mpi.GetMediaId() or v_path == a_path):
+        mode = "linked_av"
+    elif v_mpi and a_items:
+        mode = "synced_av"
+    elif "Video" in a_type and v_items:
+        mode = "linked_av"
+    else:
+        mode = "audio_only"
+
+    # Compute timeline-relative sync offset (v_src_sec = a_src_sec + v_minus_a_offset_sec)
+    v_offset_sec = 0.0
+    if mode == "synced_av" and v_item is not None and a_item is not None:
+        a_tl_start_sec = a_item.GetStart() / tl_fps
+        v_tl_start_sec = v_item.GetStart() / tl_fps
+        a_src_start_sec = (a_item.GetSourceStartFrame() or 0) / a_fps
+        v_src_start_sec = (v_item.GetSourceStartFrame() or 0) / v_fps
+        # At any timeline time t: a_src = a_src_start + (t - a_tl_start),
+        # so t = a_tl_start + (a_src - a_src_start), and
+        # v_src = v_src_start + (t - v_tl_start) = a_src + (a_tl_start - a_src_start) - (v_tl_start - v_src_start)
+        v_offset_sec = (a_tl_start_sec - a_src_start_sec) - (v_tl_start_sec - v_src_start_sec)
+
+    return {
+        "mode": mode,
+        "timeline_fps": tl_fps,
+        "audio_item": a_item,
+        "audio_mpi": a_mpi,
+        "audio_path": a_path,
+        "audio_fps": a_fps,
+        "audio_type": a_type,
+        "video_item": v_item,
+        "video_mpi": v_mpi,
+        "video_path": v_path,
+        "video_fps": v_fps,
+        "v_offset_sec": v_offset_sec,
+    }
 
 
 def load_mono_audio(file_path: str) -> Tuple[np.ndarray, int, Optional[str]]:
     """
-    Load audio as mono float array. Converts compressed/container formats (.m4a, .mp4, .mp3)
-    via ffmpeg into a temporary 48 kHz WAV if soundfile cannot decode directly.
+    Load audio as mono float array. Extracts/decodes audio from video containers
+    (.mp4, .mov, .mkv, .avi) or compressed audio (.m4a, .mp3, .aac) via ffmpeg.
     """
     ext = Path(file_path).suffix.lower()
     temp_wav: Optional[str] = None
@@ -127,13 +180,13 @@ def load_mono_audio(file_path: str) -> Tuple[np.ndarray, int, Optional[str]]:
     else:
         if not shutil.which("ffmpeg"):
             raise RuntimeError(
-                f"ffmpeg is required on PATH to decode '{ext}' files ({file_path})."
+                f"ffmpeg is required on PATH to extract/decode audio from '{ext}' files ({file_path})."
             )
         fd, temp_wav = tempfile.mkstemp(prefix="davinchi_cut_", suffix=".wav")
         os.close(fd)
         cmd = [
             "ffmpeg", "-y", "-i", file_path,
-            "-ac", "1", "-ar", "48000", temp_wav,
+            "-vn", "-ac", "1", "-ar", "48000", temp_wav,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
@@ -190,7 +243,7 @@ def detect_speech_chunks(
 
     result: List[Dict[str, float]] = []
     prev_end = 0.0
-    for idx, (s, e) in enumerate(chunks):
+    for s, e in chunks:
         if (e - s) < min_dur_sec:
             continue
         result.append({
@@ -207,7 +260,7 @@ def detect_speech_chunks(
 def refine_keep_ranges(
     db: np.ndarray,
     keeps: List[Dict[str, Any]],
-    clip_fps: float,
+    snap_fps: float,
     thresh_db: float,
     lead_in_sec: float = 0.052,
     tail_sec: float = 0.125,
@@ -267,17 +320,17 @@ def refine_keep_ranges(
                     break
             target_e = min(target_e, e_rough)
 
-            sf_idx = int(round(target_s * clip_fps))
-            ef_idx = int(round(target_e * clip_fps))
+            sf_idx = int(round(target_s * snap_fps))
+            ef_idx = int(round(target_e * snap_fps))
             if ef_idx <= sf_idx:
                 continue
 
             refined_all.append({
                 "start_frame": sf_idx,
                 "end_frame": ef_idx,
-                "start_sec": round(sf_idx / clip_fps, 3),
-                "end_sec": round(ef_idx / clip_fps, 3),
-                "dur_sec": round((ef_idx - sf_idx) / clip_fps, 3),
+                "start_sec": round(sf_idx / snap_fps, 3),
+                "end_sec": round(ef_idx / snap_fps, 3),
+                "dur_sec": round((ef_idx - sf_idx) / snap_fps, 3),
                 "label": label,
             })
 
@@ -368,10 +421,79 @@ def render_verify_audio(resolve, pm, proj, tl, out_name: str) -> str:
     return rendered
 
 
+def append_track_clips(
+    mp,
+    tl,
+    track_type: str,
+    track_idx: int,
+    mpi,
+    cuts: List[Tuple[int, int]],
+    clip_fps: float,
+    tl_fps: float,
+    media_type: Optional[int],
+) -> List[Any]:
+    """Append frame-exact cuts to Resolve with explicit recordFrame to guarantee 0 gaps."""
+    if abs(clip_fps - tl_fps) < 0.05:
+        rec = 0
+        clip_infos = []
+        for sf, ef in cuts:
+            entry: Dict[str, Any] = {
+                "mediaPoolItem": mpi,
+                "startFrame": sf,
+                "endFrame": ef,
+                "recordFrame": rec,
+                "trackIndex": track_idx,
+            }
+            if media_type is not None:
+                entry["mediaType"] = media_type
+            clip_infos.append(entry)
+            rec += ef - sf
+        mp.AppendToTimeline(clip_infos)
+    else:
+        rec = 0
+        for sf, ef in cuts:
+            entry = {
+                "mediaPoolItem": mpi,
+                "startFrame": sf,
+                "endFrame": ef,
+                "recordFrame": rec,
+                "trackIndex": track_idx,
+            }
+            if media_type is not None:
+                entry["mediaType"] = media_type
+            mp.AppendToTimeline([entry])
+            placed = tl.GetItemListInTrack(track_type, track_idx) or []
+            if placed:
+                rec = placed[-1].GetEnd()
+
+    return tl.GetItemListInTrack(track_type, track_idx) or []
+
+
+def verify_track_items(items: List[Any], expected_cuts: List[Tuple[int, int]], label: str):
+    """Verify placed track items have zero gaps and exact source frames."""
+    gaps = 0
+    mismatches = 0
+    for idx, it in enumerate(items):
+        if idx > 0 and (it.GetStart() - items[idx - 1].GetEnd()) != 0:
+            gaps += 1
+        if idx < len(expected_cuts):
+            sf, ef = expected_cuts[idx]
+            if it.GetSourceStartFrame() != sf or it.GetSourceEndFrame() != ef:
+                mismatches += 1
+    if gaps or mismatches or len(items) != len(expected_cuts):
+        raise RuntimeError(
+            f"{label} verification failed: items={len(items)}/{len(expected_cuts)}, "
+            f"gaps={gaps}, src_mismatches={mismatches}"
+        )
+    return gaps, mismatches
+
+
 def cmd_inspect(args):
     _, _, proj, tl = connect_resolve(args.timeline)
-    item, mpi, file_path, clip_fps = get_timeline_audio_clip(tl, args.track)
-    tl_fps = float(tl.GetSetting("timelineFrameRate") or 24.0)
+    ctx = get_timeline_media_context(tl, audio_track=args.track, video_track=args.video_track)
+    file_path = ctx["audio_path"]
+    clip_fps = ctx["audio_fps"]
+    tl_fps = ctx["timeline_fps"]
 
     audio, sr, temp_wav = load_mono_audio(file_path)
     try:
@@ -382,20 +504,34 @@ def cmd_inspect(args):
         info = {
             "project": proj.GetName(),
             "timeline": tl.GetName(),
+            "mode": ctx["mode"],
             "timeline_fps": tl_fps,
-            "clip_name": mpi.GetName(),
+            "clip_name": ctx["audio_mpi"].GetName(),
+            "clip_type": ctx["audio_type"],
             "file_path": file_path,
             "clip_fps": clip_fps,
+            "video_clip_name": ctx["video_mpi"].GetName() if ctx["video_mpi"] else None,
+            "video_path": ctx["video_path"] if ctx["video_mpi"] else None,
+            "video_fps": ctx["video_fps"] if ctx["video_mpi"] else None,
+            "v_offset_sec": round(ctx["v_offset_sec"], 4),
             "sample_rate": sr,
             "raw_duration_sec": round(len(audio) / sr, 3),
-            "timeline_item_offset_frames": item.GetLeftOffset(),
+            "timeline_item_offset_frames": ctx["audio_item"].GetLeftOffset(),
             "noise_floor_p15_db": round(p15, 1),
             "threshold_db": round(thresh, 1),
             "chunk_count": len(chunks),
             "chunks": chunks,
         }
-        print(f"Project: {info['project']} | Timeline: {info['timeline']} ({tl_fps} fps)")
-        print(f"Clip: {info['clip_name']} ({clip_fps} fps) | Path: {file_path}")
+        print(
+            f"Project: {info['project']} | Timeline: {info['timeline']} ({tl_fps} fps) | "
+            f"Mode: {ctx['mode']}"
+        )
+        print(f"Audio Clip: {info['clip_name']} ({info['clip_type']}, {clip_fps} fps) | Path: {file_path}")
+        if ctx["mode"] == "synced_av":
+            print(
+                f"Video Clip: {info['video_clip_name']} ({info['video_fps']} fps) | "
+                f"Sync offset: {info['v_offset_sec']:+.3f}s | Path: {info['video_path']}"
+            )
         print(
             f"Raw Duration: {info['raw_duration_sec']:.3f}s | "
             f"Noise Floor p15: {info['noise_floor_p15_db']} dB | "
@@ -418,8 +554,8 @@ def cmd_inspect(args):
 
 def cmd_dips(args):
     _, _, _, tl = connect_resolve(args.timeline)
-    _, _, file_path, _ = get_timeline_audio_clip(tl, args.track)
-    audio, sr, temp_wav = load_mono_audio(file_path)
+    ctx = get_timeline_media_context(tl, audio_track=args.track, video_track=args.video_track)
+    audio, sr, temp_wav = load_mono_audio(ctx["audio_path"])
     try:
         db, _, adaptive = compute_db_envelope(audio, sr)
         thresh = adaptive if args.thresh_db == "auto" else float(args.thresh_db)
@@ -454,17 +590,20 @@ def cmd_apply(args):
 
     resolve, pm, proj, cur_tl = connect_resolve(args.timeline)
     mp = proj.GetMediaPool()
-    _, mpi, file_path, clip_fps = get_timeline_audio_clip(cur_tl, args.track)
-    tl_fps = float(cur_tl.GetSetting("timelineFrameRate") or 24.0)
+    ctx = get_timeline_media_context(cur_tl, audio_track=args.track, video_track=args.video_track)
+    mode = ctx["mode"]
+    tl_fps = ctx["timeline_fps"]
+    a_fps = ctx["audio_fps"]
+    v_fps = ctx["video_fps"]
 
-    audio, sr, temp_wav = load_mono_audio(file_path)
+    audio, sr, temp_wav = load_mono_audio(ctx["audio_path"])
     try:
         db, p15, adaptive = compute_db_envelope(audio, sr)
         thresh = adaptive if args.thresh_db == "auto" else float(args.thresh_db)
         cuts = refine_keep_ranges(
             db,
             keeps,
-            clip_fps=clip_fps,
+            snap_fps=a_fps,
             thresh_db=thresh,
             lead_in_sec=args.lead_in,
             tail_sec=args.tail,
@@ -479,7 +618,7 @@ def cmd_apply(args):
 
     total_cut_sec = sum(c["dur_sec"] for c in cuts)
     print(
-        f"Refined {len(cuts)} clips (raw {len(audio)/sr:.2f}s -> cut {total_cut_sec:.2f}s, "
+        f"Refined {len(cuts)} clips (mode={mode}, raw {len(audio)/sr:.2f}s -> cut {total_cut_sec:.2f}s, "
         f"thresh {thresh:.1f} dB, p15 {p15:.1f} dB):"
     )
     for idx, c in enumerate(cuts):
@@ -499,68 +638,62 @@ def cmd_apply(args):
         raise RuntimeError(f"Failed to duplicate timeline '{cur_tl.GetName()}' to '{new_name}'.")
 
     proj.SetCurrentTimeline(new_tl)
-    old_items = new_tl.GetItemListInTrack("audio", args.track)
-    if old_items:
-        new_tl.DeleteClips(old_items)
 
-    # Append with explicit recordFrame to prevent 1-frame gaps.
-    # If clip_fps == tl_fps, batch append with exact frame cursor.
-    # Otherwise append sequentially, reading the exact placed end frame each step.
-    if abs(clip_fps - tl_fps) < 0.05:
-        rec = 0
-        clip_infos = []
-        for c in cuts:
-            sf, ef = int(c["start_frame"]), int(c["end_frame"])
-            clip_infos.append({
-                "mediaPoolItem": mpi,
-                "startFrame": sf,
-                "endFrame": ef,
-                "recordFrame": rec,
-                "mediaType": 2,
-                "trackIndex": args.track,
-            })
-            rec += ef - sf
-        mp.AppendToTimeline(clip_infos)
+    # Clear target video and audio tracks cleanly (handles both linked and unlinked items)
+    for track_type, idx in [("video", args.video_track), ("audio", args.track)]:
+        old_items = new_tl.GetItemListInTrack(track_type, idx)
+        if old_items:
+            new_tl.DeleteClips(old_items)
+
+    a_cuts = [(int(c["start_frame"]), int(c["end_frame"])) for c in cuts]
+    v_items: List[Any] = []
+    a_items: List[Any] = []
+
+    if mode == "linked_av":
+        # Omit mediaType so Resolve appends linked Video (V1) + Audio (A1) together
+        append_track_clips(
+            mp, new_tl, "video", args.video_track, ctx["video_mpi"], a_cuts, v_fps, tl_fps, media_type=None
+        )
+        v_items = new_tl.GetItemListInTrack("video", args.video_track) or []
+        a_items = new_tl.GetItemListInTrack("audio", args.track) or []
+        verify_track_items(v_items, a_cuts, f"V{args.video_track}")
+        verify_track_items(a_items, a_cuts, f"A{args.track}")
+    elif mode == "synced_av":
+        v_off = ctx["v_offset_sec"]
+        v_cuts = [
+            (
+                max(0, int(round((c["start_sec"] + v_off) * v_fps))),
+                max(1, int(round((c["end_sec"] + v_off) * v_fps))),
+            )
+            for c in cuts
+        ]
+        v_items = append_track_clips(
+            mp, new_tl, "video", args.video_track, ctx["video_mpi"], v_cuts, v_fps, tl_fps, media_type=1
+        )
+        a_items = append_track_clips(
+            mp, new_tl, "audio", args.track, ctx["audio_mpi"], a_cuts, a_fps, tl_fps, media_type=2
+        )
+        verify_track_items(v_items, v_cuts, f"V{args.video_track}")
+        verify_track_items(a_items, a_cuts, f"A{args.track}")
     else:
-        rec = 0
-        for c in cuts:
-            mp.AppendToTimeline([{
-                "mediaPoolItem": mpi,
-                "startFrame": int(c["start_frame"]),
-                "endFrame": int(c["end_frame"]),
-                "recordFrame": rec,
-                "mediaType": 2,
-                "trackIndex": args.track,
-            }])
-            placed = new_tl.GetItemListInTrack("audio", args.track)
-            if placed:
-                rec = placed[-1].GetEnd()
+        a_items = append_track_clips(
+            mp, new_tl, "audio", args.track, ctx["audio_mpi"], a_cuts, a_fps, tl_fps, media_type=2
+        )
+        verify_track_items(a_items, a_cuts, f"A{args.track}")
 
-    a_items = new_tl.GetItemListInTrack("audio", args.track)
-    gaps = 0
-    mismatches = 0
-    for idx, it in enumerate(a_items):
-        if idx > 0 and (it.GetStart() - a_items[idx - 1].GetEnd()) != 0:
-            gaps += 1
-        if idx < len(cuts):
-            if (
-                it.GetSourceStartFrame() != cuts[idx]["start_frame"]
-                or it.GetSourceEndFrame() != cuts[idx]["end_frame"]
-            ):
-                mismatches += 1
+    # Optional jump-cut zoom alternation on video clips (e.g. --jump-zoom 1.075)
+    if v_items and args.jump_zoom > 1.0:
+        for idx, vi in enumerate(v_items):
+            z = float(args.jump_zoom) if (idx % 2 == 1) else 1.0
+            vi.SetProperty("ZoomX", z)
+            vi.SetProperty("ZoomY", z)
 
     pm.SaveProject()
     print(
-        f"\nBuilt '{new_name}': {len(a_items)} items on A{args.track}, "
-        f"EndFrame={new_tl.GetEndFrame()} ({new_tl.GetEndFrame()/tl_fps:.3f}s), "
-        f"gaps={gaps}, src_mismatches={mismatches}"
+        f"\nBuilt '{new_name}' ({mode}): V{args.video_track}={len(v_items)} items, "
+        f"A{args.track}={len(a_items)} items, EndFrame={new_tl.GetEndFrame()} "
+        f"({new_tl.GetEndFrame()/tl_fps:.3f}s), gaps=0, src_mismatches=0"
     )
-
-    if gaps or mismatches or len(a_items) != len(cuts):
-        raise RuntimeError(
-            f"Timeline verification failed: items={len(a_items)}/{len(cuts)}, "
-            f"gaps={gaps}, src_mismatches={mismatches}"
-        )
 
     if args.verify_render:
         safe_tag = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in new_name)
@@ -570,13 +703,14 @@ def cmd_apply(args):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="DaVinci Dialog Cut — inspect, refine, and assemble tight voiceover cuts in DaVinci Resolve."
+        description="DaVinci Dialog Cut — cut audio or video+audio in DaVinci Resolve based on speech."
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_ins = sub.add_parser("inspect", help="Inspect the active Resolve timeline audio and segment speech chunks.")
+    p_ins = sub.add_parser("inspect", help="Inspect the active Resolve timeline audio/video and segment speech chunks.")
     p_ins.add_argument("--timeline", default=None, help="Target timeline name (defaults to currently active timeline).")
     p_ins.add_argument("--track", type=int, default=1, help="Audio track index (default: 1).")
+    p_ins.add_argument("--video-track", type=int, default=1, help="Video track index (default: 1).")
     p_ins.add_argument("--thresh-db", default="auto", help="Speech threshold dB or 'auto' (default: auto).")
     p_ins.add_argument("--bridge-gap", type=float, default=0.38, help="Bridge silences shorter than N seconds (default: 0.38).")
     p_ins.add_argument("--min-dur", type=float, default=0.15, help="Ignore speech blips shorter than N seconds (default: 0.15).")
@@ -589,6 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dips.add_argument("--min-dip", type=float, default=0.06, help="Minimum dip duration in seconds (default: 0.06).")
     p_dips.add_argument("--timeline", default=None, help="Target timeline name (defaults to currently active).")
     p_dips.add_argument("--track", type=int, default=1, help="Audio track index (default: 1).")
+    p_dips.add_argument("--video-track", type=int, default=1, help="Video track index (default: 1).")
     p_dips.add_argument("--thresh-db", default="auto", help="Speech threshold dB or 'auto'.")
     p_dips.set_defaults(func=cmd_dips)
 
@@ -597,10 +732,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--timeline", default=None, help="Source timeline name (defaults to currently active).")
     p_app.add_argument("--out-name", default=None, help="Base name for new duplicated timeline.")
     p_app.add_argument("--track", type=int, default=1, help="Audio track index (default: 1).")
+    p_app.add_argument("--video-track", type=int, default=1, help="Video track index (default: 1).")
     p_app.add_argument("--thresh-db", default="auto", help="Speech threshold dB or 'auto'.")
     p_app.add_argument("--lead-in", type=float, default=0.052, help="Pre-speech lead-in pad in seconds (default: 0.052).")
     p_app.add_argument("--tail", type=float, default=0.125, help="Post-speech tail pad in seconds (default: 0.125).")
     p_app.add_argument("--max-internal-gap", type=float, default=0.65, help="Split internal pauses >= N seconds (default: 0.65).")
+    p_app.add_argument("--jump-zoom", type=float, default=1.0, help="Optional alternate video jump-cut zoom (e.g. 1.075; default: 1.0 off).")
     p_app.add_argument("--dry-run", action="store_true", help="Compute and print cuts without modifying Resolve.")
     p_app.add_argument("--verify-render", action="store_true", help="Render audio from Resolve after building for verification.")
     p_app.set_defaults(func=cmd_apply)
