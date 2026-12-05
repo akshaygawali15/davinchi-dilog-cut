@@ -1,5 +1,7 @@
 # DaVinci Dialog Cut (`davinchi-dilog-cut`)
 
+![DaVinci Dialog Cut — Mistake-Free Audio & Video Cutting in DaVinci Resolve](assets/banner.png)
+
 A cross-AI skill and Python automation toolkit for **mistake-free, tightly paced voiceover and video dialogue cutting in DaVinci Resolve Studio**.
 
 Designed for creators who record continuous voiceovers or talking-head videos (in any language, including Marathi, Hindi, English, and multilingual scripts) where mistakes are corrected immediately on the fly — and who want AI to remove every retake, false start, stumble, and dead-air gap directly inside DaVinci Resolve.
@@ -119,6 +121,8 @@ python scripts/davinchi_cut.py apply --keeps keeps.json --jump-zoom 1.075 --veri
 
 ```text
 davinchi-dilog-cut/
+├── assets/
+│   └── banner.png           # Visual workflow diagram & README hero banner
 ├── SKILL.md                 # Cross-AI agent skill instructions (agentskills.io standard)
 ├── README.md                # Documentation & installation guide
 ├── requirements.txt         # numpy, soundfile
